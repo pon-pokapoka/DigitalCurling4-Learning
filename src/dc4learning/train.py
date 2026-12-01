@@ -6,6 +6,19 @@
 Defaults follow the earlier DC3 training (digitalcurling-deeplearning): SGD lr 0.003, momentum 0.9,
 weight decay 3e-4, batch 1024, fp16 autocast, loss = policy CE * --policy-weight + score CE.
 
+Policy targets (--policy-target): `played`, the shot the client chose (one-hot); or `winrate`, from
+the search's root win rates in the dataset's search records (dc4learning.data build --records):
+
+    target(a) ∝ prior(a) * exp(beta * (q~(a) - v)),  q~(a) = (N(a) q(a) + n0 v) / (N(a) + n0)
+
+over the root's recorded shots, with q(a) a shot's mean win probability over its N(a) visits, v the
+search's value of the position and prior the network's policy the search started from. n0 pulls
+shots with few visits (forced exploration) towards v, so their noisy win rates don't decide the
+target; beta is how sharply a win-rate lead shows (win-probability units: 0.05 ahead = e^(0.05 beta)).
+--prior-power 0 leaves the prior out: the target is the win rates alone, softmax(beta * q~).
+Samples without a record keep the played shot. Validation always scores the played shot, so runs
+with either target compare on the same numbers.
+
 Train/validation split is by match, so positions of one game never land on both sides.
 Every epoch writes to runs/<name>/: TensorBoard scalars, `checkpoint-NNN.pth` (to resume or
 compare), and a model the C++ client can load as-is, named after its lineage (dc4learning.naming):
@@ -26,7 +39,7 @@ import torch
 import torch.nn.functional as F
 
 from .config import runs_dir
-from .encoding import LEGAL_MASK, encode_batch, mirror_actions, mirror_pixels
+from .encoding import LEGAL_MASK, N_ACTIONS, encode_batch, mirror_actions, mirror_pixels
 from .model import PolicyValueNetwork, export, load
 from .naming import HASH, finalize, next_gen, parse, sha256
 
@@ -43,10 +56,61 @@ def parent_model(init: Path | None) -> dict:
     return {"file": real.name, "sha256": sha256(real)}
 
 
-def load_dataset(path: Path, device) -> dict[str, torch.Tensor]:
+def winrate_targets(d, beta: float, n0: float, prior: float = 1.0) -> np.ndarray:
+    """Policy targets from the search records (see the module docstring): (samples, actions)
+    float16, a probability distribution per sample with a record, all 0 for one without.
+    prior: the prior's exponent, 1 as in the docstring, 0 to leave it out (win rates alone)."""
+    n = len(d["shot"])
+    out = np.zeros((n, N_ACTIONS), dtype=np.float16)
+    count = d["rec_count"].astype(np.int64)
+    has = count > 0
+    if not has.any():
+        return out
+    sample = np.repeat(np.arange(n), count)
+    action = d["rec_action"].astype(np.int64)
+    visits = d["rec_visits"].astype(np.float64)
+    v = d["rec_value"].astype(np.float64)[sample]
+    q = (visits * d["rec_mean_value"] + n0 * v) / (visits + n0)
+    logit = prior * np.log(np.maximum(d["rec_prior"].astype(np.float64), 1e-12)) + beta * (q - v)
+    logit[~LEGAL_MASK[action]] = -np.inf
+    starts = d["rec_start"][has]
+    logit -= np.repeat(np.maximum.reduceat(logit, starts), count[has])
+    p = np.exp(logit)
+    p /= np.repeat(np.add.reduceat(p, starts), count[has])
+    np.add.at(out, (sample, action), p)  # add, in case a shot is listed twice
+    return out
+
+
+def mirror_targets(t: torch.Tensor) -> torch.Tensor:
+    """Policy targets (samples, actions) mirrored left-right (encoding.mirror_actions); mass on a shot
+    with no legal mirror is dropped and the rest renormalised."""
+    src = np.arange(N_ACTIONS)
+    dst = mirror_actions(src)
+    ok = dst >= 0
+    out = torch.zeros_like(t)
+    out[:, torch.from_numpy(dst[ok]).to(t.device)] = t[:, torch.from_numpy(src[ok]).to(t.device)]
+    total = out.float().sum(1, keepdim=True)
+    return (out.float() / total.clamp(min=1e-12)).to(t.dtype)
+
+
+def load_dataset(
+    path: Path, device, policy_target: str = "played", beta: float = 30, n0: float = 16, prior: float = 1.0
+):
     d = np.load(path)
     keys = ("pixels", "shot", "policy", "score", "match")
     out = {k: torch.from_numpy(d[k].astype(np.int64) if k != "pixels" else d[k]).to(device) for k in keys}
+    if policy_target == "winrate":
+        if "rec_count" not in d:
+            raise SystemExit(f"{path} has no search records: build it with dc4learning.data build --records")
+        t = winrate_targets(d, beta, n0, prior)
+        has = (d["rec_count"] > 0) & (d["policy"] >= 0)
+        print(
+            f"winrate targets (beta {beta:g}, n0 {n0:g}, prior^{prior:g}): {int(has.sum())} of {len(has)} samples;"
+            f" the rest keep the played shot",
+            file=sys.stderr,
+        )
+        out["target"] = torch.from_numpy(t).to(device)
+        out["has_target"] = torch.from_numpy(d["rec_count"] > 0).to(device)
     out["legal"] = torch.from_numpy(LEGAL_MASK).to(device)
     illegal = (out["policy"] >= 0) & ~out["legal"][out["policy"].clamp(min=0)]
     if illegal.any():
@@ -76,7 +140,9 @@ def split_by_match(
     return torch.isin(match, train_ids).nonzero().squeeze(1), torch.isin(match, val_ids).nonzero().squeeze(1)
 
 
-def losses(model, data, idx, policy_weight: float, amp: bool):
+def losses(model, data, idx, policy_weight: float, amp: bool, soft: bool = False):
+    """Losses of a batch. soft: the policy loss is against data["target"] where a sample has one
+    (winrate targets), else the played shot."""
     x = encode_batch(data["pixels"][idx], data["shot"][idx])
     policy_t, score_t = data["policy"][idx], data["score"][idx]
     with torch.autocast(device_type=x.device.type, dtype=torch.float16, enabled=amp):
@@ -85,7 +151,20 @@ def losses(model, data, idx, policy_weight: float, amp: bool):
     policy = policy.float().masked_fill(~data["legal"], torch.finfo(torch.float32).min)
     score = score.float()
     has_policy = policy_t >= 0
-    loss_policy = F.cross_entropy(policy[has_policy], policy_t[has_policy]) if has_policy.any() else policy.sum() * 0
+    if soft and "target" in data:
+        has_t = data["has_target"][idx]
+        t = data["target"][idx].float()
+        played = F.one_hot(policy_t.clamp(min=0), policy.shape[1]).float()
+        t = torch.where(has_t[:, None], t, played)
+        use = has_t | has_policy
+        logp = policy.log_softmax(1)
+        # 0 * log p where the target is 0, also where log p is -inf (illegal shots).
+        ce = -torch.where(t > 0, t * logp, torch.zeros_like(logp)).sum(1)
+        loss_policy = ce[use].mean() if use.any() else policy.sum() * 0
+    else:
+        loss_policy = (
+            F.cross_entropy(policy[has_policy], policy_t[has_policy]) if has_policy.any() else policy.sum() * 0
+        )
     loss_score = F.cross_entropy(score, score_t)
     return loss_policy * policy_weight + loss_score, loss_policy, loss_score, policy, score, has_policy
 
@@ -113,12 +192,23 @@ def evaluate(model, data, idx, batch_size: int, policy_weight: float, amp: bool)
         sums["score_acc"] += (score.argmax(1) == st).sum().item()
         expected = (score.softmax(1) * torch.arange(score.shape[1], device=score.device)).sum(1)
         sums["score_mae"] += (expected - st).abs().sum().item()
+        if "target" in data:
+            has_t = data["has_target"][b]
+            if has_t.any():
+                t = data["target"][b][has_t].float()
+                logp = policy[has_t].log_softmax(1)
+                ce = -torch.where(t > 0, t * logp, torch.zeros_like(logp)).sum(1)
+                sums["loss_target"] = sums.get("loss_target", 0.0) + ce.sum().item()
+                n_target = sums.get("_n_target", 0) + int(has_t.sum())
+                sums["_n_target"] = n_target
         n += k
         n_policy += kp
     for key in ("loss_policy", "policy_top1", "policy_top5"):
         sums[key] /= max(1, n_policy)
     for key in ("loss", "loss_score", "score_acc", "score_mae"):
         sums[key] /= max(1, n)
+    if "loss_target" in sums:  # policy CE against the winrate targets, where there are any
+        sums["loss_target"] /= max(1, sums.pop("_n_target"))
     return sums
 
 
@@ -140,6 +230,20 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--lr-schedule", choices=["constant", "cosine"], default="constant")
     p.add_argument("--mirror", action="store_true", help="add a left-right mirrored copy of every training sample")
     p.add_argument("--policy-weight", type=float, default=1.0)
+    p.add_argument(
+        "--policy-target",
+        choices=["played", "winrate"],
+        default="played",
+        help="played: the shot chosen; winrate: from the search records' win rates (see above)",
+    )
+    p.add_argument("--beta", type=float, default=30.0, help="winrate targets: sharpness, per unit of win probability")
+    p.add_argument("--n0", type=float, default=16.0, help="winrate targets: visits that pull a shot's win rate to v")
+    p.add_argument(
+        "--prior-power",
+        type=float,
+        default=1.0,
+        help="winrate targets: exponent of the prior, 1 = prior * exp(...), 0 = win rates alone",
+    )
     p.add_argument("--val-frac", type=float, default=0.05, help="fraction of matches held out")
     p.add_argument("--seed", type=int, default=0, help="also picks the validation matches")
     p.add_argument("--train-matches", type=int, default=0, help="train on only this many matches (0 = all)")
@@ -186,7 +290,7 @@ def main(argv: list[str] | None = None) -> int:
     (out / "args.json").write_text(json.dumps(run_info, indent=1))
     params = {k: v for k, v in vars(args).items() if k not in ("data", "init", "name", "device", "log_every")}
 
-    data = load_dataset(args.data, device)
+    data = load_dataset(args.data, device, args.policy_target, args.beta, args.n0, args.prior_power)
     train_idx, val_idx = split_by_match(data["match"], args.val_frac, args.seed, args.train_matches)
     if args.mirror:
         # Append a left-right mirrored copy of every training sample (validation stays as played).
@@ -196,8 +300,10 @@ def main(argv: list[str] | None = None) -> int:
         pol = torch.from_numpy(mirror_actions(data["policy"][train_idx].cpu().numpy())).to(device)
         data["pixels"] = torch.cat([data["pixels"], pix])
         data["policy"] = torch.cat([data["policy"], pol])
-        for k in ("shot", "score", "match"):
+        for k in ("shot", "score", "match") + (("has_target",) if "target" in data else ()):
             data[k] = torch.cat([data[k], data[k][train_idx]])
+        if "target" in data:
+            data["target"] = torch.cat([data["target"], mirror_targets(data["target"][train_idx])])
         train_idx = torch.cat([train_idx, torch.arange(n, n + len(tr), device=device)])
         kept = int((pol >= 0).sum()) / max(1, int((data["policy"][train_idx[: len(tr)]] >= 0).sum()))
         print(f"mirror: {len(tr)} mirrored samples added ({kept:.1%} keep a policy target)", file=sys.stderr)
@@ -225,7 +331,8 @@ def main(argv: list[str] | None = None) -> int:
                 f"epoch {epoch:3d} step {step:6d}  val loss {metrics['loss']:.3f}"
                 f"  policy {metrics['loss_policy']:.3f} top1 {metrics['policy_top1']:.3f}"
                 f" top5 {metrics['policy_top5']:.3f}  score {metrics['loss_score']:.3f}"
-                f" acc {metrics['score_acc']:.3f} mae {metrics['score_mae']:.2f}",
+                f" acc {metrics['score_acc']:.3f} mae {metrics['score_mae']:.2f}"
+                + (f"  target {metrics['loss_target']:.3f}" if "loss_target" in metrics else ""),
                 file=sys.stderr,
             )
         return metrics
@@ -241,7 +348,7 @@ def main(argv: list[str] | None = None) -> int:
             b = perm[i : i + args.batch_size]
             if len(b) < 2:
                 continue  # batch norm needs more than one sample
-            loss, lp, ls, *_ = losses(model, data, b, args.policy_weight, amp)
+            loss, lp, ls, *_ = losses(model, data, b, args.policy_weight, amp, soft=args.policy_target == "winrate")
             opt.zero_grad(set_to_none=True)
             scaler.scale(loss).backward()
             scaler.step(opt)

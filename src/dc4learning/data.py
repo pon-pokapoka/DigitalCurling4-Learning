@@ -17,6 +17,8 @@ Match names written by dc4learning.selfplay carry each team's version ID,
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import re
 import sys
 import urllib.error
@@ -28,7 +30,7 @@ import pandas as pd
 
 from . import versions
 from .api import DC4Client, matches_any
-from .config import data_dir
+from .config import data_dir, load_env
 from .encoding import score_class, shot_to_action, stone_pixels
 from .naming import finalize, slug
 
@@ -157,17 +159,61 @@ def load_match(match_id: str) -> tuple[dict, pd.DataFrame]:
     return meta, states
 
 
-def match_samples(meta: dict, states: pd.DataFrame) -> dict[str, np.ndarray]:
+RECORD_VERSION = 1  # DigitalCurling4-CNN's kSearchRecordVersion this reads
+RECORD_FIELDS = ("action", "visits", "explore_visits", "mean_value", "prior")
+
+
+def record_dir(path: str | Path | None = None) -> Path | None:
+    """Where the clients' search records are read from: `path`, else DC4_RECORD_DIR; None if neither."""
+    load_env()
+    path = path or os.environ.get("DC4_RECORD_DIR")
+    return Path(path) if path else None
+
+
+def record_file_name(match_id: str, team: int) -> str:
+    """The client's file for a match and team (search_record.cpp, RecordFileName)."""
+    name = re.sub(r"[^A-Za-z0-9._-]", "_", match_id) or "unknown-match"
+    if set(name) == {"."}:
+        name = "unknown-match"
+    return f"{name}-team{team}.jsonl"
+
+
+def load_records(directory: Path, match_id: str) -> dict[tuple[int, int], dict]:
+    """The search records of one match, both teams, by (end, shot in the end) of the position searched.
+
+    A client restarted mid-match appends to its file, so a position searched twice keeps its last
+    record; a line cut short (the client stopped while writing) is skipped."""
+    out: dict[tuple[int, int], dict] = {}
+    for team in (0, 1):
+        f = directory / record_file_name(match_id, team)
+        if not f.is_file():
+            continue
+        for line in f.read_text().splitlines():
+            try:
+                r = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if r.get("version") != RECORD_VERSION:
+                raise ValueError(f"{f}: search record version {r.get('version')}, this reads {RECORD_VERSION}")
+            out[(int(r["state"]["end"]), int(r["state"]["shot"]))] = r
+    return out
+
+
+def match_samples(meta: dict, states: pd.DataFrame, records: dict | None = None) -> dict[str, np.ndarray]:
     """Training samples of one match: one per shot thrown, from the position it was thrown from.
 
     policy = the shot the client chose (`actual_*`, the requested shot before execution noise),
     score = the hammer team's net points in that end.
+    With `records` (`load_records`), also each position's search: "record" holds the record, or
+    None where the client wrote none.
     """
     match = meta["match"]
     by_id = {match["first_team_id"]: "team0", match["second_team_id"]: "team1"}
     other = {"team0": "team1", "team1": "team0"}
     s0, s1 = meta["score0"], meta["score1"]
     out = {k: [] for k in ("pixels", "shot", "policy", "score", "end", "team", "won")}
+    if records is not None:
+        out["record"] = []
     for end, g in states.groupby("end_number"):
         first = g[g["total_shot_number"] == 0]
         if first.empty or end >= len(s0) or not (g["total_shot_number"] == 16).any():
@@ -187,6 +233,44 @@ def match_samples(meta: dict, states: pd.DataFrame) -> dict[str, np.ndarray]:
             out["end"].append(end)
             out["team"].append(0 if team == "team0" else 1)
             out["won"].append(meta["winner"] == team)
+            if records is not None:
+                out["record"].append(records.get((int(end), int(row["total_shot_number"]))))
+    return out
+
+
+def record_arrays(records: list[dict | None], policy: np.ndarray) -> dict[str, np.ndarray]:
+    """Search records of the samples, in order, as flat arrays: sample i's root shots are
+    rec_*[rec_start[i] : rec_start[i] + rec_count[i]] (rec_count 0: no record). Per sample:
+    rec_value (the search's visit-weighted mean win probability, `search_value`), rec_root (the
+    network's value, `root_value`) and rec_chosen (`chosen_action`). Win probabilities are the
+    searching team's, the team throwing the sample's shot."""
+    counts = np.array([len(r["actions"]["action"]) if r else 0 for r in records], dtype=np.int32)
+    start = np.concatenate([[0], np.cumsum(counts)[:-1]]).astype(np.int64)
+
+    def flat(field, dtype):
+        parts = [np.asarray(r["actions"][field], dtype=dtype) for r in records if r]
+        return np.concatenate(parts) if parts else np.zeros(0, dtype=dtype)
+
+    out = {
+        "rec_start": start,
+        "rec_count": counts,
+        "rec_action": flat("action", np.int16),
+        "rec_visits": flat("visits", np.int32),
+        "rec_explore_visits": flat("explore_visits", np.int32),
+        "rec_mean_value": flat("mean_value", np.float32),
+        "rec_prior": flat("prior", np.float32),
+        "rec_value": np.array([r["search_value"] if r else np.nan for r in records], dtype=np.float32),
+        "rec_root": np.array([r["root_value"] if r else np.nan for r in records], dtype=np.float32),
+        "rec_chosen": np.array([r["chosen_action"] if r else -1 for r in records], dtype=np.int16),
+    }
+    has = counts > 0
+    mismatch = int((has & (out["rec_chosen"] != policy)).sum())
+    print(
+        f"search records: {int(has.sum())} of {len(records)} samples ({has.mean() if len(has) else 0:.1%}),"
+        f" {counts[has].mean() if has.any() else 0:.0f} root shots each;"
+        f" {mismatch} whose chosen shot isn't the played one",
+        file=sys.stderr,
+    )
     return out
 
 
@@ -268,11 +352,14 @@ def build_dataset(
     client: str | None = None,
     until: str | None = None,
     tournament: str | None = None,
+    records: Path | None = None,
 ) -> Path:
     """Samples of finished matches (read from the server) where both teams match the filters.
 
     Writes datasets/<selection>-n<matches>-<hash>.npz and its sidecar .json: the filters, the
     match IDs, the versions that played them, and the commit of this code (dc4learning.naming).
+    With `records` (a directory of the clients' search records), also the searches' root
+    statistics (`record_arrays`), the targets of `dc4learning.train --policy-target winrate`.
     """
     root = root or data_dir()
     index = select_matches(
@@ -280,9 +367,11 @@ def build_dataset(
     )
     selection = slug(selection or selection_label("selfplay", image, model, client, since, tournament))
     cols = {k: [] for k in ("pixels", "shot", "policy", "score", "end", "team", "won", "match")}
+    if records:
+        cols["record"] = []
     for i, match_id in enumerate(index["match_id"]):
         meta, states = load_match(match_id)
-        s = match_samples(meta, states)
+        s = match_samples(meta, states, load_records(records, match_id) if records else None)
         for k, v in s.items():
             cols[k].extend(v)
         cols["match"].extend([i] * len(s["shot"]))
@@ -297,6 +386,8 @@ def build_dataset(
         "match": np.array(cols["match"], dtype=np.int32),
         "match_ids": index["match_id"].to_numpy(dtype=str),
     }
+    if records:
+        arrays.update(record_arrays(cols["record"], arrays["policy"]))
     tmp = root / "datasets" / f".{selection}.tmp.npz"
     tmp.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(tmp, **arrays)
@@ -313,8 +404,10 @@ def build_dataset(
                 "since": since,
                 "until": until,
                 "tournament": tournament,
+                "records": bool(records),
             },
             "samples": len(arrays["shot"]),
+            "samples_with_records": int((arrays["rec_count"] > 0).sum()) if records else 0,
             "played_by": played_by(index),
             "match_ids": index["match_id"].tolist(),
         },
@@ -346,7 +439,19 @@ def main(argv: list[str] | None = None) -> int:
         help="only matches in tournaments with this name (shell-style wildcards; several: comma-separated)."
         " Any match name, so evaluation tournaments can be chosen too",
     )
+    b.add_argument(
+        "--records",
+        nargs="?",
+        const="",
+        default=None,
+        help="add the clients' search records from this directory (no value: DC4_RECORD_DIR)",
+    )
     args = p.parse_args(argv)
+    records = None
+    if args.records is not None:
+        records = record_dir(args.records or None)
+        if records is None or not records.is_dir():
+            p.error(f"--records: no directory {records or '(DC4_RECORD_DIR is not set)'}")
     build_dataset(
         args.selection,
         args.image,
@@ -355,6 +460,7 @@ def main(argv: list[str] | None = None) -> int:
         client=args.client,
         until=args.until,
         tournament=args.tournament,
+        records=records,
     )
     return 0
 
