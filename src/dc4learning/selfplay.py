@@ -37,6 +37,7 @@ SELFPLAY_LABEL = "dc4learning/selfplay"
 CREATOR_LABEL = "dc4learning/create-match"
 MATCH_LABEL = "dc4learning/match-id"
 TEAM_LABEL = "dc4learning/team"
+RECORD_MOUNT = "/records"
 
 
 def log(msg: str) -> None:
@@ -229,13 +230,22 @@ def job_manifest(args: argparse.Namespace, match_id: str, match_name: str, team:
         mounts.append({"name": "server-ca", "mountPath": "/etc/dc4", "readOnly": True})
         volumes.append({"name": "server-ca", "configMap": {"name": args.ca_configmap}})
 
+    uid = 10001
+    if args.record_claim:
+        # Search records (DigitalCurling4-CNN's DC_RECORD_DIR): one JSON Lines file per match and
+        # team on the claimed volume. The pod runs as the account that owns the volume's folder.
+        env.append({"name": "DC_RECORD_DIR", "value": RECORD_MOUNT})
+        mounts.append({"name": "records", "mountPath": RECORD_MOUNT})
+        volumes.append({"name": "records", "persistentVolumeClaim": {"claimName": args.record_claim}})
+        uid = args.record_uid
+
     pod_spec: dict = {
         "restartPolicy": "OnFailure",
         "automountServiceAccountToken": False,
         "securityContext": {
             "runAsNonRoot": True,
-            "runAsUser": 10001,
-            "runAsGroup": 10001,
+            "runAsUser": uid,
+            "runAsGroup": uid,
             "seccompProfile": {"type": "RuntimeDefault"},
         },
         "containers": [
@@ -400,6 +410,17 @@ def main(argv: list[str] | None = None) -> int:
         "--client-env",
         default=env("SELFPLAY_CLIENT_ENV"),
         help="extra environment of the clients, KEY=VALUE[,KEY=VALUE...], e.g. DC_TEAM_NAME_FULL=1",
+    )
+    p.add_argument(
+        "--record-claim",
+        default=env("SELFPLAY_RECORD_CLAIM"),
+        help="PersistentVolumeClaim the clients write their search records to (DC_RECORD_DIR); default: none",
+    )
+    p.add_argument(
+        "--record-uid",
+        type=int,
+        default=int(env("SELFPLAY_RECORD_UID") or 10001),
+        help="UID/GID the clients run as when recording: the owner of the volume's folder",
     )
     p.add_argument("--threads", type=int, default=0, help="search threads per client; 0 = all node CPUs")
     p.add_argument("--deadline", type=int, default=3600, help="activeDeadlineSeconds per client Job")
