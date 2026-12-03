@@ -132,12 +132,12 @@ def games(
     out = pd.DataFrame(rows)
     if out.empty:
         return out
-    for col in ("image", "image_id", "client", "model", "model_sha256"):
+    for col in ("image", "image_id", "client", "model", "model_sha256", "win_table"):
         for t in (0, 1):
             out[f"{col}{t}"] = None
     for i, row in out.iterrows():
         for t, v in enumerate(versions.match_versions(row["match_id"], row["match_name"]).values()):
-            for col in ("image_id", "client", "model", "model_sha256"):
+            for col in ("image_id", "client", "model", "model_sha256", "win_table"):
                 out.at[i, f"{col}{t}"] = v[col]
             out.at[i, f"image{t}"] = (v["image"] or "").rsplit(":", 1)[-1] or images_from_name(row["match_name"])[t]
     # time_loss: one side's clock ran out, so the result was decided by time, not play; the

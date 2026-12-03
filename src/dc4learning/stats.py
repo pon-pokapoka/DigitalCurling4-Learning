@@ -57,15 +57,18 @@ def cluster_status() -> str | None:
 
 
 def pairing_table(index: pd.DataFrame) -> pd.DataFrame:
-    """One row per unordered pair of versions (client/model): games, wins of A and B, draws, A's win rate, p-value."""
+    """One row per unordered pair of versions (client/model[+t<win table>]): games, wins of A and B, draws,
+    A's win rate, p-value."""
     from scipy.stats import binomtest
 
     rows = {}
 
     def version(m, t):
-        # client commit / model, e.g. "a604b03/gen0"; the image tag if the versions are unknown
+        # client commit / model, e.g. "a604b03/gen0", "+t<hash>" for an image's own win table;
+        # the image tag if the versions are unknown
         if m.get(f"client{t}") or m.get(f"model{t}"):
-            return f"{m.get(f'client{t}') or '?'}/{m.get(f'model{t}') or '?'}"
+            table = f"+t{m[f'win_table{t}']}" if m.get(f"win_table{t}") else ""
+            return f"{m.get(f'client{t}') or '?'}/{m.get(f'model{t}') or '?'}{table}"
         return m.get(f"image{t}") or "?"
 
     for _, m in index.iterrows():
