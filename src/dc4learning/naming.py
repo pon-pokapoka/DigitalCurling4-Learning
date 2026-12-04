@@ -6,6 +6,7 @@ the chain can be followed by file name alone (`find -name '*-<hash>.*'`):
     model     <gen>-e<epoch>-p<parent>-d<dataset>-<hash>.pt   gen1-e007-p588f425c-d1a2b3c4d-3f2a9c1d.pt
     dataset   <selection>-n<matches>-<hash>.npz                selfplay-gen0-n506-1a2b3c4d.npz
     win table win_table-<selection>-n<matches>-<hash>.csv     win_table-selfplay-gen0-n506-7c9e0f12.csv
+              win_table-<selection>-n<matches>-b<base>-<hash>.csv   updated from the base table
     root      <gen>-<hash>.pt, win_table-<hash>.csv           no recorded origin (e.g. gen0-588f425c.pt)
 
 Next to each artifact is a sidecar with the same name and `.json`: kind, sha256, creation time, the
@@ -32,7 +33,9 @@ MODEL_RE = re.compile(
 )
 ROOT_MODEL_RE = re.compile(r"^(?P<gen>[a-z0-9]+)-(?P<hash>[0-9a-f]{8})\.pt$")
 DATASET_RE = re.compile(r"^(?P<selection>.+)-n(?P<matches>\d+)-(?P<hash>[0-9a-f]{8})\.npz$")
-TABLE_RE = re.compile(r"^win_table-(?:(?P<selection>.+)-n(?P<matches>\d+)-)?(?P<hash>[0-9a-f]{8})\.csv$")
+TABLE_RE = re.compile(
+    r"^win_table-(?:(?P<selection>.+)-n(?P<matches>\d+)-(?:b(?P<base>[0-9a-f]{8})-)?)?(?P<hash>[0-9a-f]{8})\.csv$"
+)
 
 
 def sha256(path: str | Path) -> str:
@@ -125,7 +128,7 @@ def trace(path: str | Path, roots: list[Path], depth: int = 0) -> list[str]:
         lines.append(f"{pad}  {len(meta.get('match_ids', []))} matches, played by {meta.get('played_by')}")
     if not meta and depth == 0:
         lines.append(f"{pad}  no sidecar {meta_path.name}")
-    for key, label in (("parent", "parent model"), ("dataset", "trained on")):
+    for key, label in (("parent", "parent model"), ("dataset", "trained on"), ("base", "updated from")):
         if key in fields:
             found = find(fields[key], roots)
             lines.append(f"{pad}  {label}: " + ("" if found else f"*-{fields[key]}.* not found"))

@@ -97,18 +97,27 @@ containerd (`imagePullPolicy: IfNotPresent`). Pods use
 
 ## Logs, training and evaluation
 
-The loop is: self-play with the current client, read the games from the server, train, build a client image with
-the trained model, play it against the current one, and promote it if it wins.
+The loop is: self-play with the current client, read the games from the server, train, update the win table
+from the same games, build a client image with the trained model and the updated table, play it against the
+current one, and promote both if it wins.
 
 ```bash
 scripts/client-image.sh ../DigitalCurling4-CNN origin/development gen0   # cnn-client:<commit>, model named gen0
 python -m dc4learning.data build --model gen0          # data/datasets/selfplay-gen0-n<matches>-<hash>.npz
 python -m dc4learning.train --data data/datasets/selfplay-gen0-n<...>.npz --init data/models/best.pt --name gen1
-scripts/model-image.sh runs/gen1/gen1-e007-p<...>.pt   # cnn-client:<commit>_gen1-<hash>, pushed to IMAGE_REGISTRY
-python -m dc4learning.selfplay --opponent-image cnn-client:<commit>_gen1-<hash> --matches 200   # evaluation
-python -m dc4learning.wintable --model gen0            # optional: a win table from the same games
+python -m dc4learning.wintable --model gen0 --base data/tables/best.csv   # the champion's table, updated
+WIN_TABLE=data/tables/win_table-selfplay-gen0-n<...>-b<...>-<hash>.csv \
+  scripts/model-image.sh runs/gen1/gen1-e007-p<...>.pt   # cnn-client:<commit>_gen1-<hash>-t<table>, pushed
+python -m dc4learning.selfplay --opponent-image cnn-client:<commit>_gen1-<hash>-t<table> --matches 200   # evaluation
 python -m dc4learning.stats                            # wins per client/model pair, binomial test
 ```
+
+The win table gives the search a position's win probability from the score, the hammer and the ends left
+(between ends, and after the end the network predicts). It should describe how the current clients play,
+so each generation updates the champion's table (`data/tables/best.csv`) from its self-play games:
+`wintable --base` takes the observed win rate of every cell with at least 20 games, keeps the base table's
+elsewhere, and makes each end's column non-decreasing in the lead. Without `--base` it estimates a table
+from scratch. Without `WIN_TABLE`, `model-image.sh` keeps the base image's table.
 
 With `IMAGE_REGISTRY` set (e.g. in `.env`), the image scripts push what they build to
 `<registry>/cnn-client:<tag>` and print that reference last; give it to `selfplay`. A base image
@@ -146,15 +155,20 @@ model and training games (`python -m dc4learning.versions list`, `... show <matc
   | model | `<gen>-e<epoch>-p<parent>-d<dataset>-<hash>.pt` | `gen1-e007-p588f425c-d372b3689-3f2a9c1d.pt` |
   | dataset | `<selection>-n<matches>-<hash>.npz` | `selfplay-gen0-n539-372b3689.npz` |
   | win table | `win_table-<selection>-n<matches>-<hash>.csv` | `win_table-selfplay-gen0-n539-ef24445e.csv` |
+  | updated win table | `win_table-<selection>-n<matches>-b<base>-<hash>.csv` | `win_table-selfplay-gen7a-n498-b648e2603-1a2b3c4d.csv` |
   | root (origin not recorded) | `<gen>-<hash>.pt`, `win_table-<hash>.csv` | `gen0-588f425c.pt` |
 
   `train` names its exports this way (the generation is the parent's + 1, or the same when resuming a
   checkpoint), `data build` its datasets and `wintable` its tables. `python -m dc4learning.versions trace
   <file>` follows the chain and checks each file still matches its hash.
 - Consumers use links with the names they expect: `src/engine/model/traced.pt` and `win_table.csv` in the
-  CNN repo, `data/models/best.pt` here for the current champion. `model-image.sh` keeps each model it
-  packages (with its sidecar) in `data/models/` and tags the image `<base tag>_<gen>-<hash>`; promoting a
-  generation is repointing `best.pt` (and, for new client builds, the CNN repo's links).
+  CNN repo, `data/models/best.pt` and `data/tables/best.csv` here for the current champion. `model-image.sh`
+  keeps each model it packages (with its sidecar) in `data/models/` and tags the image
+  `<base tag>_<gen>-<hash>`, or `<base tag>_<gen>-<hash>-t<table hash>` with `WIN_TABLE`; promoting a
+  generation is repointing `best.pt` and `best.csv` (and, for new client builds, the CNN repo's links).
+- An image built with its own win table has a version ID ending in `.t<table hash>`
+  (`<client>.<model>.<hash>.t<table>`), so games played with different tables are told apart; `stats`
+  shows such a version as `<client>/<model>+t<table>`. Images with the client's table keep their IDs.
 - `client-image.sh` and `model-image.sh` record images and models and also stamp the facts into the
   image as labels; `train` writes the starting model's sha256 and the dataset's makeup into
   `runs/<name>/args.json`, which `model-image.sh` reads for the lineage.

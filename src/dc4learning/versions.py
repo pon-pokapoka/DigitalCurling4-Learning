@@ -6,6 +6,9 @@ Three identities:
   - client: the DigitalCurling4-CNN commit the client binary was built from.
   - model: sha256 of the `traced.pt` inside the image. The CNN repo doesn't track its model
     files, so the commit alone doesn't say which model an image runs.
+  - win table: sha256 of the image's `win_table.csv`. An image built with its own table
+    (scripts/model-image.sh with WIN_TABLE) names it in its version ID; one with the client's
+    table doesn't, so the IDs of older images are unchanged.
 
 File names record lineage (dc4learning.naming): a model is
 `<gen>-e<epoch>-p<parent hash>-d<dataset hash>-<hash>.pt` with a sidecar .json, and is used through
@@ -13,7 +16,7 @@ links with the names its users expect: `traced.pt` in the CNN repo, `data/models
 current champion) here. Promoting a model is repointing the link.
 
 Records, under `config.data_dir()/versions` (not committed):
-    images.json            image ID -> refs, client commit, model sha256, built from
+    images.json            image ID -> refs, client commit, model and win table sha256, built from
     models.json            model sha256 -> name, source, parent model, training dataset
     matches/<id>.json      older matches only: each team's image (new matches carry their version ID
                            in the server's match and tournament names instead)
@@ -48,8 +51,11 @@ LABEL_MODEL_SHA = "io.github.dc4learning.model.sha256"
 LABEL_MODEL_NAME = "io.github.dc4learning.model.name"
 LABEL_MODEL_SOURCE = "io.github.dc4learning.model.source"
 LABEL_PARENT_IMAGE = "io.github.dc4learning.parent-image"
+LABEL_TABLE_SHA = "io.github.dc4learning.win-table.sha256"  # set only on an image given its own table
+LABEL_TABLE_SOURCE = "io.github.dc4learning.win-table.source"
 
 MODEL_PATH_IN_IMAGE = "/app/src/engine/model/traced.pt"
+TABLE_PATH_IN_IMAGE = "/app/src/engine/model/win_table.csv"
 
 
 def _dir() -> Path:
@@ -160,6 +166,15 @@ def register_image(
             check=True,
         ).stdout
         model_sha = out.split()[0]
+    table_sha = labels.get(LABEL_TABLE_SHA)
+    if not table_sha:
+        out = subprocess.run(
+            ["docker", "run", "--rm", "--entrypoint", "sha256sum", ref, TABLE_PATH_IN_IMAGE],
+            capture_output=True,
+            text=True,
+            check=False,  # an image without a table: none recorded
+        ).stdout
+        table_sha = out.split()[0] if out else None
     imgs = images()
     rec = imgs.get(image_id, {"registered_at": _now(), "refs": []})
     if ref not in rec["refs"]:
@@ -171,6 +186,9 @@ def register_image(
         {
             "client_commit": client_commit or labels.get(LABEL_CLIENT) or rec.get("client_commit"),
             "model_sha256": model_sha,
+            "win_table_sha256": table_sha or rec.get("win_table_sha256"),
+            "own_win_table": bool(labels.get(LABEL_TABLE_SHA)),
+            "win_table_source": labels.get(LABEL_TABLE_SOURCE) or rec.get("win_table_source"),
             "parent_image": labels.get(LABEL_PARENT_IMAGE) or rec.get("parent_image"),
             "created": inspect.get("Created"),
         }
@@ -199,6 +217,8 @@ def team_version(ref: str | None, image_id: str | None) -> dict:
         "client": rec.get("client_commit"),
         "model_sha256": sha,
         "model": model_label(sha),
+        # the image's own win table (8 hex digits), None for the client's (see version_id)
+        "win_table": (rec.get("win_table_sha256") or "")[:8] or None if rec.get("own_win_table") else None,
     }
 
 
@@ -226,11 +246,14 @@ def match_record(match_id: str) -> dict | None:
     return json.loads(path.read_text()) if path.exists() else None
 
 
-VERSION_ID_RE = re.compile(r"^(?P<client>[0-9a-z]+)\.(?P<model>[0-9a-z]+)\.(?P<hash>[0-9a-f]{8})$")
+VERSION_ID_RE = re.compile(
+    r"^(?P<client>[0-9a-z]+)\.(?P<model>[0-9a-z]+)\.(?P<hash>[0-9a-f]{8})(?:\.t(?P<table>[0-9a-f]{8}))?$"
+)
 
 
 def version_id(ref: str) -> str | None:
-    """`<client commit>.<model>.<model hash>` of a recorded image, e.g. a604b03.gen0.588f425c.
+    """`<client commit>.<model>.<model hash>[.t<win table hash>]` of a recorded image, e.g.
+    a604b03.gen0.588f425c, or 97d65d5.gen9.1a2b3c4d.t4229be9e for an image with its own win table.
 
     This is what match and tournament names carry, so the server's database alone says what
     played each match. None if the image isn't recorded (see register-image)."""
@@ -238,16 +261,18 @@ def version_id(ref: str) -> str | None:
     if not rec or not rec.get("client_commit") or not rec.get("model_sha256"):
         return None
     sha = rec["model_sha256"]
-    return f"{rec['client_commit']}.{model_label(sha)}.{sha[:8]}"
+    table = f".t{rec['win_table_sha256'][:8]}" if rec.get("own_win_table") and rec.get("win_table_sha256") else ""
+    return f"{rec['client_commit']}.{model_label(sha)}.{sha[:8]}{table}"
 
 
 def parse_version_id(text: str | None) -> dict | None:
-    """{"client", "model", "model_sha256"} from a version ID (full sha256 if the model is recorded)."""
+    """{"client", "model", "model_sha256", "win_table"} from a version ID (full sha256 if the model is
+    recorded; win_table: the image's own table, 8 hex digits, or None for the client's)."""
     m = VERSION_ID_RE.match(text or "")
     if not m:
         return None
     sha = next((s for s in models() if s.startswith(m["hash"])), m["hash"])
-    return {"client": m["client"], "model": m["model"], "model_sha256": sha}
+    return {"client": m["client"], "model": m["model"], "model_sha256": sha, "win_table": m["table"]}
 
 
 def match_versions(match_id: str, match_name: str | None = None) -> dict[str, dict]:
@@ -322,7 +347,11 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps({"record": match_record(args.match_id), "versions": match_versions(args.match_id)}, indent=1))
     elif args.cmd == "register-image":
         image_id, rec = register_image(args.ref, args.client_commit, args.model_name, args.model_source)
-        print(f"{args.ref}: {image_id[:19]} client {rec.get('client_commit')} model {model_label(rec['model_sha256'])}")
+        table = (rec.get("win_table_sha256") or "?")[:8]
+        print(
+            f"{args.ref}: {image_id[:19]} client {rec.get('client_commit')} model {model_label(rec['model_sha256'])}"
+            f" win table {table}{' (own)' if rec.get('own_win_table') else ''}"
+        )
     elif args.cmd == "trace":
         roots = [data_dir() / "models", data_dir() / "datasets", data_dir() / "tables", runs_dir()]
         print("\n".join(trace(args.path, roots)))
