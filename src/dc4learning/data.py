@@ -242,8 +242,11 @@ def record_arrays(records: list[dict | None], policy: np.ndarray) -> dict[str, n
     """Search records of the samples, in order, as flat arrays: sample i's root shots are
     rec_*[rec_start[i] : rec_start[i] + rec_count[i]] (rec_count 0: no record). Per sample:
     rec_value (the search's visit-weighted mean win probability, `search_value`), rec_root (the
-    network's value, `root_value`) and rec_chosen (`chosen_action`). Win probabilities are the
-    searching team's, the team throwing the sample's shot."""
+    network's value, `root_value`), rec_chosen (`chosen_action`), rec_best (`best_action`, the
+    search's own choice; records from before it was written: the chosen shot) and rec_sampled
+    (temperature sampling played another shot than the best, so the end's result follows a
+    deliberately different move: see `sampled_score_mask`). Win probabilities are the searching
+    team's, the team throwing the sample's shot."""
     counts = np.array([len(r["actions"]["action"]) if r else 0 for r in records], dtype=np.int32)
     start = np.concatenate([[0], np.cumsum(counts)[:-1]]).astype(np.int64)
 
@@ -262,16 +265,36 @@ def record_arrays(records: list[dict | None], policy: np.ndarray) -> dict[str, n
         "rec_value": np.array([r["search_value"] if r else np.nan for r in records], dtype=np.float32),
         "rec_root": np.array([r["root_value"] if r else np.nan for r in records], dtype=np.float32),
         "rec_chosen": np.array([r["chosen_action"] if r else -1 for r in records], dtype=np.int16),
+        "rec_best": np.array([r.get("best_action", r["chosen_action"]) if r else -1 for r in records], dtype=np.int16),
     }
+    out["rec_sampled"] = (counts > 0) & (out["rec_best"] != out["rec_chosen"])
     has = counts > 0
     mismatch = int((has & (out["rec_chosen"] != policy)).sum())
     print(
         f"search records: {int(has.sum())} of {len(records)} samples ({has.mean() if len(has) else 0:.1%}),"
         f" {counts[has].mean() if has.any() else 0:.0f} root shots each;"
-        f" {mismatch} whose chosen shot isn't the played one",
+        f" {mismatch} whose chosen shot isn't the played one;"
+        f" {int(out['rec_sampled'].sum())} sampled instead of the search's best",
         file=sys.stderr,
     )
     return out
+
+
+def sampled_score_mask(match: np.ndarray, end: np.ndarray, shot: np.ndarray, sampled: np.ndarray) -> np.ndarray:
+    """Samples whose score target a sampled move biases: in an end where temperature sampling
+    played another shot than the search's best, every position up to and including the last such
+    shot. Their end result follows a deliberately different move, so it understates the position;
+    positions after it were played normally and keep their target."""
+    mask = np.zeros(len(shot), dtype=bool)
+    if not sampled.any():
+        return mask
+    key = match.astype(np.int64) * 64 + end.astype(np.int64)
+    last = {}
+    for k, s in zip(key[sampled], shot[sampled]):
+        last[k] = max(last.get(k, -1), int(s))
+    limit = np.array([last.get(k, -1) for k in key])
+    mask[:] = shot <= limit
+    return mask
 
 
 def select_matches(
