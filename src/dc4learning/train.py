@@ -19,6 +19,11 @@ target; beta is how sharply a win-rate lead shows (win-probability units: 0.05 a
 Samples without a record keep the played shot. Validation always scores the played shot, so runs
 with either target compare on the same numbers.
 
+Self-play that explores with temperature sampling (dc4learning.selfplay --temperature) sometimes
+plays another shot than the search's best. The end's result then follows that move, so by default
+(--sampled-ends drop) the positions of that end up to the sampled move lose their score target;
+their policy targets, from the search, stay. --sampled-ends keep uses every result as played.
+
 Train/validation split is by match, so positions of one game never land on both sides.
 Every epoch writes to runs/<name>/: TensorBoard scalars, `checkpoint-NNN.pth` (to resume or
 compare), and a model the C++ client can load as-is, named after its lineage (dc4learning.naming):
@@ -39,6 +44,7 @@ import torch
 import torch.nn.functional as F
 
 from .config import runs_dir
+from .data import sampled_score_mask
 from .encoding import LEGAL_MASK, N_ACTIONS, encode_batch, mirror_actions, mirror_pixels
 from .model import PolicyValueNetwork, export, load
 from .naming import HASH, finalize, next_gen, parse, sha256
@@ -94,11 +100,25 @@ def mirror_targets(t: torch.Tensor) -> torch.Tensor:
 
 
 def load_dataset(
-    path: Path, device, policy_target: str = "played", beta: float = 30, n0: float = 16, prior: float = 1.0
+    path: Path,
+    device,
+    policy_target: str = "played",
+    beta: float = 30,
+    n0: float = 16,
+    prior: float = 1.0,
+    sampled_ends: str = "drop",
 ):
     d = np.load(path)
     keys = ("pixels", "shot", "policy", "score", "match")
     out = {k: torch.from_numpy(d[k].astype(np.int64) if k != "pixels" else d[k]).to(device) for k in keys}
+    if sampled_ends == "drop" and "rec_sampled" in d:
+        drop = sampled_score_mask(d["match"], d["end"], d["shot"], d["rec_sampled"])
+        out["score"][torch.from_numpy(drop).to(device)] = -1
+        print(
+            f"sampled moves: {int(d['rec_sampled'].sum())}; {int(drop.sum())} of {len(drop)} samples"
+            f" before them in their end lose the score target",
+            file=sys.stderr,
+        )
     if policy_target == "winrate":
         if "rec_count" not in d:
             raise SystemExit(f"{path} has no search records: build it with dc4learning.data build --records")
@@ -151,6 +171,7 @@ def losses(model, data, idx, policy_weight: float, amp: bool, soft: bool = False
     policy = policy.float().masked_fill(~data["legal"], torch.finfo(torch.float32).min)
     score = score.float()
     has_policy = policy_t >= 0
+    has_score = score_t >= 0  # -1: no score target (--sampled-ends drop)
     if soft and "target" in data:
         has_t = data["has_target"][idx]
         t = data["target"][idx].float()
@@ -165,7 +186,7 @@ def losses(model, data, idx, policy_weight: float, amp: bool, soft: bool = False
         loss_policy = (
             F.cross_entropy(policy[has_policy], policy_t[has_policy]) if has_policy.any() else policy.sum() * 0
         )
-    loss_score = F.cross_entropy(score, score_t)
+    loss_score = F.cross_entropy(score[has_score], score_t[has_score]) if has_score.any() else score.sum() * 0
     return loss_policy * policy_weight + loss_score, loss_policy, loss_score, policy, score, has_policy
 
 
@@ -175,22 +196,24 @@ def evaluate(model, data, idx, batch_size: int, policy_weight: float, amp: bool)
     sums = {
         k: 0.0 for k in ("loss", "loss_policy", "loss_score", "policy_top1", "policy_top5", "score_acc", "score_mae")
     }
-    n = n_policy = 0
+    n = n_policy = n_score = 0
     for i in range(0, len(idx), batch_size):
         b = idx[i : i + batch_size]
         loss, lp, ls, policy, score, has_policy = losses(model, data, b, policy_weight, amp)
         k = len(b)
         kp = int(has_policy.sum())
+        has_score = data["score"][b] >= 0
+        ks = int(has_score.sum())
         sums["loss"] += loss.item() * k
         sums["loss_policy"] += lp.item() * kp
-        sums["loss_score"] += ls.item() * k
+        sums["loss_score"] += ls.item() * ks
         pt = data["policy"][b][has_policy]
         top5 = policy[has_policy].topk(5, dim=1).indices
         sums["policy_top1"] += (top5[:, 0] == pt).sum().item()
         sums["policy_top5"] += (top5 == pt[:, None]).any(dim=1).sum().item()
-        st = data["score"][b]
-        sums["score_acc"] += (score.argmax(1) == st).sum().item()
-        expected = (score.softmax(1) * torch.arange(score.shape[1], device=score.device)).sum(1)
+        st, sc = data["score"][b][has_score], score[has_score]
+        sums["score_acc"] += (sc.argmax(1) == st).sum().item()
+        expected = (sc.softmax(1) * torch.arange(sc.shape[1], device=sc.device)).sum(1)
         sums["score_mae"] += (expected - st).abs().sum().item()
         if "target" in data:
             has_t = data["has_target"][b]
@@ -203,10 +226,12 @@ def evaluate(model, data, idx, batch_size: int, policy_weight: float, amp: bool)
                 sums["_n_target"] = n_target
         n += k
         n_policy += kp
+        n_score += ks
     for key in ("loss_policy", "policy_top1", "policy_top5"):
         sums[key] /= max(1, n_policy)
-    for key in ("loss", "loss_score", "score_acc", "score_mae"):
-        sums[key] /= max(1, n)
+    for key in ("loss_score", "score_acc", "score_mae"):
+        sums[key] /= max(1, n_score)
+    sums["loss"] /= max(1, n)
     if "loss_target" in sums:  # policy CE against the winrate targets, where there are any
         sums["loss_target"] /= max(1, sums.pop("_n_target"))
     return sums
@@ -243,6 +268,12 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         default=1.0,
         help="winrate targets: exponent of the prior, 1 = prior * exp(...), 0 = win rates alone",
+    )
+    p.add_argument(
+        "--sampled-ends",
+        choices=["drop", "keep"],
+        default="drop",
+        help="score targets before a temperature-sampled move in its end: drop (default) or keep (see above)",
     )
     p.add_argument("--val-frac", type=float, default=0.05, help="fraction of matches held out")
     p.add_argument("--seed", type=int, default=0, help="also picks the validation matches")
@@ -290,7 +321,7 @@ def main(argv: list[str] | None = None) -> int:
     (out / "args.json").write_text(json.dumps(run_info, indent=1))
     params = {k: v for k, v in vars(args).items() if k not in ("data", "init", "name", "device", "log_every")}
 
-    data = load_dataset(args.data, device, args.policy_target, args.beta, args.n0, args.prior_power)
+    data = load_dataset(args.data, device, args.policy_target, args.beta, args.n0, args.prior_power, args.sampled_ends)
     train_idx, val_idx = split_by_match(data["match"], args.val_frac, args.seed, args.train_matches)
     if args.mirror:
         # Append a left-right mirrored copy of every training sample (validation stays as played).

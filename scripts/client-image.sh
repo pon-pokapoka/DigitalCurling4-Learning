@@ -11,6 +11,10 @@
 # win_table.csv are links to versioned files (e.g. traced.pt -> gen0-588f425c.pt); the model name
 # defaults to the part before the hash.
 #
+# The client is built with its self-play features (DigitalCurling4-CNN #48: search records,
+# exploration options, the full team name); CLIENT_DIAGNOSTICS=1 adds --verbose and --perf-log.
+# Clients from before #48 have both anyway and ignore the build arguments.
+#
 # Recorded in data/versions (dc4learning.versions): the client commit, the model's sha256 and name,
 # and the image ID. The image carries the same facts as labels.
 # If IMAGE_REGISTRY is set (environment or the repo's .env), the image is pushed there as
@@ -20,7 +24,7 @@
 set -euo pipefail
 
 if [[ $# -lt 1 || $# -gt 3 ]]; then
-  sed -n '2,19p' "$0" >&2
+  sed -n '2,23p' "$0" >&2
   exit 1
 fi
 cnn="$(cd "$1" && pwd)"
@@ -51,8 +55,13 @@ echo "building $image from $commit (model ${sha:0:12}); the first build takes a 
 # The build has no .git (git archive), so pass the client its build ID, as `git describe` names
 # the commit (e.g. v2026.07-70-gddff1ad). Ignored by clients older than DigitalCurling4-CNN #33.
 build_id="$(git -C "$cnn" describe --tags --always "$commit")"
+diagnostics=OFF
+[[ "${CLIENT_DIAGNOSTICS:-}" == 1 ]] && diagnostics=ON
 docker build -q -t "$image" \
   --build-arg "BUILD_ID=$build_id" \
+  --build-arg SELFPLAY=ON \
+  --build-arg "DIAGNOSTICS=$diagnostics" \
+  --label "io.github.dc4learning.client.diagnostics=$diagnostics" \
   --label "io.github.dc4learning.client.build-id=$build_id" \
   --label "org.opencontainers.image.revision=$commit" \
   --label "io.github.dc4learning.model.sha256=$sha" \

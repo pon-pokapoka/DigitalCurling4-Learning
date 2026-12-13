@@ -90,6 +90,14 @@ kubectl access to the namespace. Game defaults are the official 10-end setting (
 (`KEY=VALUE[,KEY=VALUE...]`); `DC_TEAM_NAME_FULL=1` makes clients from DigitalCurling4-CNN #33 on
 send a team name with their build ID and model and table hashes, which the server records.
 
+For training data, self-play can explore, as AlphaGo Zero did: `--dirichlet-epsilon 0.25` mixes noise
+into the root prior of every search, so shots the network rates low (guards, many draws) get searched;
+`--temperature 1` samples the first shots of each end among the near-best instead of always playing the
+best (`--temperature-shots`, default 4; `--temperature-max-drop`, default 0.03 win probability). They
+need a client built with its self-play features (`scripts/client-image.sh` does that, from
+DigitalCurling4-CNN #48 on), are refused in evaluation matches, and put the run's games in their own
+tournament, `selfplay-<version>-explore`. Keep evaluation and promotion matches clean.
+
 The namespace needs one Secret per team (keys `auth-id`, `auth-pw`) and the client image where the GPU
 node can get it: in a registry the node pulls from (`IMAGE_REGISTRY`, see below), or imported into its
 containerd (`imagePullPolicy: IfNotPresent`). Pods use
@@ -111,6 +119,12 @@ WIN_TABLE=data/tables/win_table-selfplay-gen0-n<...>-b<...>-<hash>.csv \
 python -m dc4learning.selfplay --opponent-image cnn-client:<commit>_gen1-<hash>-t<table> --matches 200   # evaluation
 python -m dc4learning.stats                            # wins per client/model pair, binomial test
 ```
+
+With search records (`data build --records`), a dataset marks the shots temperature sampling played
+instead of the search's best (`rec_sampled`). `train` then drops the score targets of the positions up
+to that shot in its end, whose result followed a deliberately different move (`--sampled-ends keep` to
+use them); their policy targets, from the search, stay. Build client images with `CLIENT_DIAGNOSTICS=1`
+for `--verbose` and `--perf-log`.
 
 The win table gives the search a position's win probability from the score, the hammer and the ends left
 (between ends, and after the end the network predicts). It should describe how the current clients play,

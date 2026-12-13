@@ -12,6 +12,13 @@ without losing track of running matches.
 Cluster-specific settings (namespace, server URL, Secret names, image) have no defaults:
 pass them as options or set them in the repo's `.env` (not committed; see `.env.example`).
 
+Exploration (self-play only; needs a client image with the self-play features, see
+scripts/client-image.sh): --dirichlet-epsilon mixes Dirichlet noise into the root prior of every
+search, --temperature samples early moves of each end among the near-best (DigitalCurling4-CNN's
+--dirichlet-* and --temperature* options). Off by default. Evaluation matches refuse them, and a
+run that explores gets its own tournament, selfplay-<version>-explore, so its games aren't mixed
+with clean self-play by accident.
+
 No credentials pass through this machine: matches are created by a short Job that logs in
 with `--creator-secret`, and the clients use `--team0-secret` / `--team1-secret` (Secrets
 with keys `auth-id`, `auth-pw`, already in the namespace). This process only needs kubectl
@@ -185,11 +192,40 @@ def match_name(args: argparse.Namespace, n: int) -> str:
     return f"{args.match_prefix}-{teams}-{datetime.now():%Y%m%d-%H%M%S}-m{n}"
 
 
+# Exploration options: (argument, client environment variable, help).
+EXPLORATION = (
+    ("dirichlet_epsilon", "DC_DIRICHLET_EPSILON", "weight of the root-prior Dirichlet noise; 0.25 in AlphaGo Zero"),
+    ("dirichlet_alpha", "DC_DIRICHLET_ALPHA", "its concentration (client default 0.016, about 10 / legal shots)"),
+    ("temperature", "DC_TEMPERATURE", "sample the move with weight visits^(1/T); 1 = in proportion to visits"),
+    ("temperature_shots", "DC_TEMPERATURE_SHOTS", "sample on the first this many shots of each end (client default 4)"),
+    (
+        "temperature_max_drop",
+        "DC_TEMPERATURE_MAX_DROP",
+        "only among moves this close to the best (client default 0.03)",
+    ),
+)
+
+
+def exploring(args: argparse.Namespace) -> bool:
+    """Whether the clients explore: noise or sampling switched on."""
+    return bool(args.dirichlet_epsilon) or bool(args.temperature)
+
+
+def exploration_env(args: argparse.Namespace) -> list[dict]:
+    """The clients' environment for the exploration options that are set."""
+    return [
+        {"name": var, "value": f"{getattr(args, name):g}"}
+        for name, var, _ in EXPLORATION
+        if getattr(args, name) is not None
+    ]
+
+
 def default_tournament(args: argparse.Namespace) -> str:
-    """One tournament per run: selfplay-<version>, or eval-<candidate>-vs-<opponent> (sides alternate)."""
+    """One tournament per run: selfplay-<version> (-explore when exploring), or
+    eval-<candidate>-vs-<opponent> (sides alternate)."""
     if args.opponent_image:
         return f"eval-{version_label(args.image)}-vs-{version_label(args.opponent_image)}"
-    return f"{args.match_prefix}-{version_label(args.image)}"
+    return f"{args.match_prefix}-{version_label(args.image)}" + ("-explore" if exploring(args) else "")
 
 
 def job_manifest(args: argparse.Namespace, match_id: str, match_name: str, team: int, image: str) -> dict:
@@ -211,6 +247,7 @@ def job_manifest(args: argparse.Namespace, match_id: str, match_name: str, team:
     for item in filter(None, (args.client_env or "").split(",")):
         key, _, value = item.strip().partition("=")
         env.append({"name": key, "value": value})
+    env.extend(exploration_env(args))
     if args.threads:
         env.append({"name": "DC_CLIENT_THREADS", "value": str(args.threads)})
     else:
@@ -422,6 +459,14 @@ def main(argv: list[str] | None = None) -> int:
         default=int(env("SELFPLAY_RECORD_UID") or 10001),
         help="UID/GID the clients run as when recording: the owner of the volume's folder",
     )
+    x = p.add_argument_group("exploration (self-play only; unset: the client's default, off)")
+    for name, var, help_text in EXPLORATION:
+        x.add_argument(
+            "--" + name.replace("_", "-"),
+            type=int if name == "temperature_shots" else float,
+            default=None,
+            help=f"{help_text} ({var})",
+        )
     p.add_argument("--threads", type=int, default=0, help="search threads per client; 0 = all node CPUs")
     p.add_argument("--deadline", type=int, default=3600, help="activeDeadlineSeconds per client Job")
     p.add_argument("--poll", type=float, default=10, help="seconds between checks")
@@ -456,6 +501,11 @@ def main(argv: list[str] | None = None) -> int:
     missing = [f"--{k.replace('_', '-')} ({v})" for k, v in required.items() if not getattr(args, k)]
     if missing:
         p.error("missing settings, pass them or set them in .env: " + ", ".join(missing))
+    if args.opponent_image and any(getattr(args, name) is not None for name, _, _ in EXPLORATION):
+        p.error("exploration options are for self-play: evaluation matches play the clients as they are")
+    client_env_keys = {item.strip().partition("=")[0] for item in (args.client_env or "").split(",")}
+    if client_env_keys & {var for _, var, _ in EXPLORATION}:
+        p.error("set exploration with its options (--dirichlet-epsilon, --temperature, ...), not --client-env")
     args.creator_secret = args.creator_secret or args.team0_secret
     args.match_prefix = args.match_prefix or ("eval" if args.opponent_image else "selfplay")
     args.tournament = args.tournament or default_tournament(args)
