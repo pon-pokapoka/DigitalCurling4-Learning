@@ -203,12 +203,20 @@ EXPLORATION = (
         "DC_TEMPERATURE_MAX_DROP",
         "only among moves this close to the best (client default 0.03)",
     ),
+    ("opening_shots", "DC_OPENING_SHOTS", "explore the first this many shots of each end wide"),
+    (
+        "opening_explore_rate",
+        "DC_OPENING_EXPLORE_RATE",
+        "on those shots, share of root visits forced onto untested shots (draws only on an empty sheet)",
+    ),
+    ("opening_min_visits", "DC_OPENING_MIN_VISITS", "play those shots uniformly among shots with this many visits"),
+    ("opening_max_drop", "DC_OPENING_MAX_DROP", "and this close to the best (client default 0.03)"),
 )
 
 
 def exploring(args: argparse.Namespace) -> bool:
     """Whether the clients explore: noise or sampling switched on."""
-    return bool(args.dirichlet_epsilon) or bool(args.temperature)
+    return bool(args.dirichlet_epsilon) or bool(args.temperature) or bool(args.opening_shots)
 
 
 def exploration_env(args: argparse.Namespace) -> list[dict]:
@@ -463,7 +471,7 @@ def main(argv: list[str] | None = None) -> int:
     for name, var, help_text in EXPLORATION:
         x.add_argument(
             "--" + name.replace("_", "-"),
-            type=int if name == "temperature_shots" else float,
+            type=int if name in ("temperature_shots", "opening_shots", "opening_min_visits") else float,
             default=None,
             help=f"{help_text} ({var})",
         )
